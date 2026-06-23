@@ -31,16 +31,33 @@ class rite_weight_model:
         self.knn_indices = indices[:, 1:]
     
         
-    def rite_weight_iter(self,weights_started,clusters,total_iterations,weightout_fq,output_file='Reweights',learning_rate=1,smoothing_factor=0.01,smoothing_factor_nn=0.00,seed=42):
+    def rite_weight_iter(self,weights_started,clusters,total_iterations,weightout_fq,output_file='Reweights',learning_rate=1,smoothing_factor=0.01,smoothing_factor_nn=0.00,seed=42, save_last=10):
         self.total_clusters = clusters
         self.clusterer = RandomClustering(self.trans_from_feat,self.trans_to_feat,self.total_clusters,seed)
         
         total_segs = len(self.trans_from_feat)
-        with h5py.File(output_file+'.h5', 'w') as f:
-            dset1 = f.create_dataset('weights_out', (total_segs, total_iterations//weightout_fq))
+        h5file = h5py.File(output_file + ".h5", "w")
+
+        weights_history = h5file.create_dataset(
+            "weights_history",
+            shape=(total_iterations//weightout_fq, total_segs),
+            dtype=np.float32,
+            chunks=(1, total_segs),
+            compression="gzip"
+        )
+        
+        h5file.attrs["clusters"] = clusters
+        h5file.attrs["total_iterations"] = total_iterations
+        h5file.attrs["learning_rate"] = learning_rate
+        h5file.attrs["seed"] = seed  
+        h5file.attrs["weightout_fq"] = weightout_fq
+        h5file.attrs["smoothing_factor"] = smoothing_factor
+        h5file.attrs["smoothing_factor_nn"] = smoothing_factor_nn
+        
         neg_event_counter = 0  # <-- counter
         max_neg_events = 10
         weights_in = weights_started
+        last_save_idx = -1
         for reweight_iteration in range(total_iterations):
             pSS_min = 0.0
             while pSS_min <= 0:
@@ -54,11 +71,14 @@ class rite_weight_model:
             weights_in = weights_out 
             
             if ( ((reweight_iteration%weightout_fq)==0) ):
-                with h5py.File(output_file+'.h5', 'a') as f:
-                     dset = f['weights_out']
-                     dset[:, reweight_iteration // weightout_fq] = weights_out 
-                print(reweight_iteration)
+                save_idx=reweight_iteration // weightout_fq
+                weights_history[save_idx, :] = weights_out.astype(np.float32)
+
+                if save_idx % 10 == 0:
+                    h5file.flush()
             
+                print(reweight_iteration)
+                last_save_idx = save_idx
             #Remove low weights Ref Seg 
             neg_weight_seg = np.where(weights_in[:]<= self.thero_weight_ref)    
             if (len(neg_weight_seg[0]) > 0):
@@ -79,7 +99,28 @@ class rite_weight_model:
                     ref_to_remove_indices = np.where(self.ref_segs_indices==neg_weight_seg_array[i_to_remove])
                     self.ref_segs_indices = np.delete(self.ref_segs_indices, ref_to_remove_indices[0], axis=0)
                     self.ref_segs_feat = np.delete(self.ref_segs_feat, ref_to_remove_indices[0], axis=0)
-            
+        
+        h5file.flush()
+        
+        # ---- compute average of last save_last saved iterations ----
+        
+        if last_save_idx >= 0:
+
+            num_saved = last_save_idx + 1
+            n_avg = min(save_last, num_saved)
+        
+            start_idx = num_saved - n_avg
+        
+            avg_weights = (
+                weights_history[start_idx:num_saved]
+                .mean(axis=0)
+                .astype(np.float32)
+            )
+        
+            np.save(output_file + "_avg_last.npy", avg_weights)
+        
+        h5file.close()
+        
     def smooth_weights_knn(self, weights, smoothing_factor_nn=0.01):
 
         if smoothing_factor_nn <= 0:
