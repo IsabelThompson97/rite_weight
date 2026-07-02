@@ -6,19 +6,37 @@ import rite_weight.transition_matrix_utils as tm
 from rite_weight.reweighting_utils import reweights_calculate
 
 class rite_weight_model:
-    def __init__(self, config, knn_k=10, build_knn=False):
+    def __init__(self, config, knn_k=10, build_knn=False, dedup_rtol=1e-3):
         # Load input arrays and other parameters
         self.trans_from_feat = np.load(config['trans_from_Rfeat_path'])
         self.trans_to_feat = np.load(config['trans_to_Rfeat_path'])
         self.thero_weight_ref = 0.0  #Change to very small value bcz of which NAN could be there in Tmatrix
         
-        # Round to 3 decimals
-        trans_from_feat_rounded = np.round(self.trans_from_feat, decimals=3)
+        # De-duplicate near-identical start features to form the cluster-center pool.
+        # A fixed absolute quantum (np.round(..., decimals=3)) is a fine mesh for cossin in
+        # [-1, 1] but arbitrary for tICA coordinates, whose scale (unit-variance vs
+        # commute/kinetic-map) shifts the effective mesh by orders of magnitude. Use a
+        # per-dimension RELATIVE quantum q*sigma_d instead: scale-invariant, near-identical
+        # to the old 1e-3 on cossin (sigma~0.7 -> quantum~7e-4), and correct for any tICA
+        # scaling without re-tuning. Byte-identical split children collapse at any quantum;
+        # the relative mesh only affects the near-duplicate threshold for distinct-but-close
+        # starts, which is exactly where scale matters.
+        self.dedup_rtol = dedup_rtol
+        sigma = self.trans_from_feat.std(axis=0)
+        sigma = np.where(sigma > 0, sigma, 1.0)          # guard constant/zero-spread dims
+        quantum = dedup_rtol * sigma
+        trans_from_feat_rounded = np.round(self.trans_from_feat / quantum) * quantum
         # Extract unique rows and their indices
         unique_rows, unique_indices = np.unique(trans_from_feat_rounded, axis=0, return_index=True)
         # Store for use in other methods
         self.ref_segs_feat = unique_rows
         self.ref_segs_indices = unique_indices
+        # Visibility: print the collapse ratio so an over-merge is obvious.
+        print(
+            f"[rite_weight] dedup rtol={dedup_rtol}: {len(unique_rows)}/"
+            f"{len(self.trans_from_feat)} unique starts "
+            f"(collapse ratio {len(unique_rows) / len(self.trans_from_feat):.4f})"
+        )
         
         # Build nearest-neighbor graph once -- ONLY when kNN smoothing will actually be
         # used (smoothing_factor_nn > 0). The fit + full N-point kneighbors query is the
@@ -39,7 +57,7 @@ class rite_weight_model:
             self.knn_indices = None
     
         
-    def rite_weight_iter(self,weights_started,clusters,total_iterations,weightout_fq,output_file='Reweights',learning_rate=1,smoothing_factor=0.01,smoothing_factor_nn=0.00,seed=42, save_last=10):
+    def rite_weight_iter(self,weights_started,clusters,total_iterations,weightout_fq,output_file='Reweights',learning_rate=1,smoothing_factor=0.0,smoothing_factor_nn=0.00,seed=42, save_last=10):
         self.total_clusters = clusters
         self.clusterer = RandomClustering(self.trans_from_feat,self.trans_to_feat,self.total_clusters,seed)
         
@@ -67,13 +85,25 @@ class rite_weight_model:
         weights_in = weights_started
         last_save_idx = -1
         broke_early_at = None  # truncation guard: iteration at which the loop broke early
+        max_pSS_redraws = 5000  # bounded retry cap for the pSS<=0 rejection loop
+        pSS_redraws_per_iter = []  # draws needed per iteration (coverage diagnostic)
         for reweight_iteration in range(total_iterations):
             pSS_min = 0.0
+            n_draws = 0
             while pSS_min <= 0:
+                if n_draws >= max_pSS_redraws:
+                    raise RuntimeError(
+                        f"pSS<=0 rejection loop exceeded {max_pSS_redraws} redraws at "
+                        f"iteration {reweight_iteration}: no random clustering yielded an "
+                        f"all-positive steady state. The pooled data is likely disconnected "
+                        f"across a barrier (poorly-connected subsample?)."
+                    )
                 trans_index_pair = self.clusterer.get_random_clusters_cdist(self.ref_segs_feat)
-                Tmatrix = tm.get_Tmatrix(weights_in,trans_index_pair) 
+                Tmatrix = tm.get_Tmatrix(weights_in,trans_index_pair)
                 pSS = tm.get_steady_state(Tmatrix)
-                pSS_min = np.min(pSS)  
+                pSS_min = np.min(pSS)
+                n_draws += 1
+            pSS_redraws_per_iter.append(n_draws)
             # Reweight traj 
             weights_out = reweights_calculate(weights_in,trans_index_pair,pSS,learning_rate,smoothing_factor) 
             weights_out = self.smooth_weights_knn(weights_out,smoothing_factor_nn)
@@ -123,6 +153,23 @@ class rite_weight_model:
             print(
                 f'WARNING: reweighting loop truncated at iteration {broke_early_at} of '
                 f'{total_iterations}; the averaging window is NOT a converged tail.'
+            )
+
+        # ---- pSS redraw-frequency diagnostic (local) --------------------------------
+        # How often the pSS<=0 rejection loop had to redraw. On a well-connected corpus
+        # every iteration succeeds on the first draw (n_draws==1); a high redraw rate is a
+        # coverage signal that the pool is barely connected across a barrier.
+        if pSS_redraws_per_iter:
+            _rd = np.asarray(pSS_redraws_per_iter)
+            h5file.attrs["pSS_max_draws"] = int(_rd.max())
+            h5file.attrs["pSS_mean_draws"] = float(_rd.mean())
+            h5file.attrs["pSS_iters_needing_redraw"] = int((_rd > 1).sum())
+            h5file.attrs["pSS_redraw_cap"] = max_pSS_redraws
+            print(
+                f"[rite_weight] pSS draws/iter: max={int(_rd.max())} "
+                f"mean={_rd.mean():.3f} "
+                f"iters_needing_redraw={int((_rd > 1).sum())}/{len(_rd)} "
+                f"(cap {max_pSS_redraws})"
             )
 
         # ---- compute average of last save_last saved iterations ----
