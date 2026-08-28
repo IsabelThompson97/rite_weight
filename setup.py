@@ -3,15 +3,15 @@ from setuptools import setup, find_packages
 
 setup(
     name='rite_weight',
-    version='0.1',
+    version='0.2.0',  # kept in sync with rite_weight.__version__
     packages=find_packages(),  # auto-discovers submodules like riteweight_pkg
     install_requires=[
         'numpy',
         'scipy',
         'h5py',
+        'scikit-learn',
     ],
 )
-
 
    
 

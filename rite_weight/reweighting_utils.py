@@ -1,29 +1,47 @@
 import numpy as np
 
-def reweights_calculate(weights_input,trans_from_to,pSSarray,learning_rate=1,smoothing_factor=0.01):
-    weights_output = np.full(len(weights_input),np.nan)
-    for i in range(len(pSSarray)):
-        present_seg_reweight = np.where(trans_from_to[:,0]==i)
-        present_seg_weights_in = weights_input[present_seg_reweight[0]] 
-        if (len(present_seg_reweight[0]) > 0):
-            current_sum = np.sum(present_seg_weights_in)
-            scaling_factor = pSSarray[i] / current_sum
-            for j in range(len(present_seg_reweight[0])):
-                weights_output[present_seg_reweight[0][j]] = weights_input[present_seg_reweight[0][j]]*scaling_factor
-            # optional nudge towards average weight
-            idx = present_seg_reweight[0]
-            cluster_mean = np.mean(weights_output[idx])
-            weights_output[idx] = (
-                    (1-smoothing_factor) * weights_output[idx] + smoothing_factor * cluster_mean
-                    )
 
-    sum_weights = np.sum(weights_output)
-    weights_output = weights_output/sum_weights  
+def reweights_calculate(weights_input, trans_from_to, pSSarray,
+                        learning_rate=1, smoothing_factor=0.01,
+                        no_smooth_states=None):
+    """Rescale segment weights so each state's total matches the steady state.
 
-    
-    weights_output_reduced = (weights_output * learning_rate)
-    weights_new = (weights_input*(1.0-learning_rate)) + (weights_output_reduced)
-    sum_weights = np.sum(weights_new)
-    weights_new = weights_new/sum_weights
-     
-    return weights_new    
+    Each segment in state i is scaled by pSS[i] / (current weight of i),
+    fixing state totals while preserving relative weights within each state.
+    The optional nudge then pulls segments toward their state's mean by
+    `smoothing_factor` -- the only step that redistributes weight within a
+    state.
+
+    no_smooth_states
+        States exempt from the nudge (e.g. source/sink macrostates that
+        should keep their given internal ratios). None nudges every state.
+    """
+    weights_input = np.asarray(weights_input, dtype=np.float64)
+    states = np.asarray(trans_from_to)[:, 0]
+    n_states = len(pSSarray)
+
+    # Weight and population currently in each state.
+    state_sums = np.bincount(states, weights=weights_input, minlength=n_states)
+    state_counts = np.bincount(states, minlength=n_states)
+
+    # Empty states keep a scaling of 0; they hold no segments to rescale.
+    with np.errstate(divide='ignore', invalid='ignore'):
+        scaling = np.where(state_sums > 0, pSSarray / state_sums, 0.0)
+    weights_output = weights_input * scaling[states]
+
+    if smoothing_factor > 0:
+        # After rescaling a state holds pSS[i], so its mean is pSS[i]/count.
+        with np.errstate(divide='ignore', invalid='ignore'):
+            state_means = np.where(state_counts > 0,
+                                   pSSarray / np.maximum(state_counts, 1), 0.0)
+        nudge = np.full(n_states, smoothing_factor)
+        if no_smooth_states is not None:
+            nudge[np.asarray(list(no_smooth_states), dtype=np.int64)] = 0.0
+        f = nudge[states]
+        weights_output = (1.0 - f) * weights_output + f * state_means[states]
+
+    weights_output /= weights_output.sum()
+
+    weights_new = (1.0 - learning_rate) * weights_input \
+        + learning_rate * weights_output
+    return weights_new / weights_new.sum()
